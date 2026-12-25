@@ -1,0 +1,68 @@
+# LabelFusion: headless replication image, layered on the authors' own image.
+#
+# The authors' image (2017) brings Director, LCM and ElasticFusion, but its ElasticFusion was
+# compiled with CUDA 8 and cannot run on GPUs from 2018 on. Here the same ElasticFusion sources
+# are rebuilt with CUDA 11.8. Xvfb replaces the display and VirtualGL gives ElasticFusion an
+# NVIDIA OpenGL context without an X server on the GPU.
+#
+# Build (from the repository root):
+#   docker build -f docker/Dockerfile.demo -t osrr/robotlocomotion__labelfusion:demo .
+# Sample data (5.4 GB):
+#   docker/fetch_sample.sh <data>
+# Demo:
+#   docker run --rm --gpus all -e NVIDIA_DRIVER_CAPABILITIES=all \
+#     -v <data>:/data:ro osrr/robotlocomotion__labelfusion:demo
+
+ARG UPSTREAM=robotlocomotion/labelfusion@sha256:4367d13eab843cae05dc4376dc1342bf6bdf614fd8f52ac9f8e66d17811406fe
+
+FROM nvidia/cuda:11.8.0-devel-ubuntu18.04 AS cuda
+
+FROM nvidia/opengl:1.0-glvnd-runtime-ubuntu16.04 AS glvnd
+
+# ---- ElasticFusion, same commit as in the authors' image, for recent GPUs
+FROM ${UPSTREAM} AS efusion
+COPY --from=cuda /usr/local/cuda-11.8/bin /opt/cuda/bin
+COPY --from=cuda /usr/local/cuda-11.8/nvvm /opt/cuda/nvvm
+COPY --from=cuda /usr/local/cuda-11.8/targets/x86_64-linux/include /opt/cuda/include
+COPY --from=cuda /usr/local/cuda-11.8/targets/x86_64-linux/lib/libcudart* \
+                 /usr/local/cuda-11.8/targets/x86_64-linux/lib/libculibos.a /opt/cuda/lib/
+COPY docker/cuda_egl_shim.cpp /tmp/
+RUN g++ -std=c++11 -shared -fPIC /tmp/cuda_egl_shim.cpp -o /opt/libcuda_egl_shim.so -ldl
+RUN ln -s . /opt/cuda/targets && ln -s . /opt/cuda/x86_64-linux && ln -s lib /opt/cuda/lib64 \
+ && export CMAKE_PREFIX_PATH=/root/install && cp -r /root/ElasticFusion /opt/elasticfusion \
+ && cd /opt/elasticfusion \
+ && sed -i 's/+= __shfl_down(/+= __shfl_down_sync(0xffffffff, /' Core/src/Cuda/reduce.cu \
+ && rm -rf Core/build GUI/build && mkdir Core/build GUI/build \
+ && cd Core/build && cmake ../src -DCUDA_TOOLKIT_ROOT_DIR=/opt/cuda "-DCUDA_ARCH_BIN=52 61 70 75 86" \
+ && make -j3 \
+ && cd ../../GUI/build && cmake ../src -DCUDA_TOOLKIT_ROOT_DIR=/opt/cuda && make -j3
+
+FROM ${UPSTREAM}
+RUN rm -f /etc/apt/sources.list.d/* && apt-get update \
+ && apt-get install -y --no-install-recommends xvfb wget ca-certificates \
+      python-imaging \
+ && wget -q -O /tmp/vgl.deb https://github.com/VirtualGL/virtualgl/releases/download/3.1/virtualgl_3.1_amd64.deb \
+ && apt-get install -y --no-install-recommends /tmp/vgl.deb \
+ && rm -rf /tmp/vgl.deb /var/lib/apt/lists/*
+
+COPY --from=glvnd /usr/local/lib/x86_64-linux-gnu /opt/glvnd/lib
+COPY --from=glvnd /usr/local/share/glvnd /usr/local/share/glvnd
+COPY --from=efusion /opt/elasticfusion/Core/build/libefusion.so /opt/elasticfusion/Core/build/
+COPY --from=efusion /opt/elasticfusion/Core/src/Shaders /opt/elasticfusion/Core/src/Shaders
+COPY --from=efusion /opt/elasticfusion/GUI/build/ElasticFusion /opt/elasticfusion/GUI/build/
+COPY --from=efusion /opt/libcuda_egl_shim.so /opt/elasticfusion/
+
+# Converter that run_prep would otherwise clone and build at run time
+RUN git clone -q https://github.com/peteflorence/ply.git /opt/labelfusion/src/ply \
+ && cd /opt/labelfusion/src/ply && git checkout -q f7d800acf2c804c714ab589d002777daba985566 && make
+
+COPY . /opt/labelfusion
+# LabelFusion looks for its data in <source>/data. Everything is written to /work.
+RUN ln -s /work /opt/labelfusion/data \
+ && mkdir -p /work /data /out && useradd -m -u 1000 user && chown user /work /out \
+ && chmod 755 /root \
+ && mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
+WORKDIR /opt/labelfusion
+ENTRYPOINT []
+USER user
+CMD ["bash", "docker/demo.sh"]
